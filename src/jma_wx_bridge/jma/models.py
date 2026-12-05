@@ -1,4 +1,4 @@
-"""Data models for parsed JMA Atom entries and VPFD51 forecasts."""
+"""Data models for parsed JMA Atom entries, VPFD51 short-term, and VPFW50 weekly forecasts."""
 
 from __future__ import annotations
 
@@ -61,3 +61,27 @@ class AreaForecast(BaseModel):
     weather: list[WeatherSlot] = Field(default_factory=list)
     pop: list[PopSlot] = Field(default_factory=list)
     stations: list[StationTemperature] = Field(default_factory=list)
+
+
+class WeeklyDay(BaseModel):
+    """Single day entry from a JMA VPFW50 weekly forecast."""
+
+    date: str
+    weather_code: str | None = None
+    weather_text: str | None = None
+    pop_percent: int | None = None
+    temp_min_c: float | None = None
+    temp_max_c: float | None = None
+
+
+class WeeklyAreaForecast(BaseModel):
+    """Parsed VPFW50 weekly forecast for a single JMA weekly forecast area."""
+
+    office_code: str
+    area_code: str
+    area_name: str
+    report_datetime: str
+    publishing_office: str | None = None
+    station_code: str | None = None
+    station_name: str | None = None
+    days: list[WeeklyDay] = Field(default_factory=list)

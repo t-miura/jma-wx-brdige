@@ -18,7 +18,7 @@ from fastapi.responses import JSONResponse
 from jma_wx_bridge.cache import SQLiteCache
 from jma_wx_bridge.config import Settings
 from jma_wx_bridge.geo import GeoRouter
-from jma_wx_bridge.jma import JMAWorker
+from jma_wx_bridge.jma import AreaForecast, JMAWorker
 from jma_wx_bridge.translator import translate_forecast
 
 
@@ -128,6 +128,7 @@ async def healthz(request: Request) -> dict[str, object]:
         "status": "ok",
         "areas_loaded": router.area_count,
         "cached_forecasts": cache.count_forecasts(),
+        "cached_weekly_forecasts": cache.count_weekly_forecasts(),
     }
 
 
@@ -156,8 +157,18 @@ async def forecast(
         recent = cache.get_recent_forecasts(
             area.class10_code, office_code=area.office_code, limit=8
         )
-        if recent:
-            cached = recent[-1]
+        weekly = cache.get_latest_weekly_forecast(area.class10_code, office_code=area.office_code)
+        if recent or weekly is not None:
+            cached = (
+                recent[-1]
+                if recent
+                else AreaForecast(
+                    office_code=area.office_code,
+                    class10_code=area.class10_code,
+                    area_name=area.name,
+                    report_datetime=weekly.report_datetime if weekly is not None else "",
+                )
+            )
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             payload = translate_forecast(
                 cached,
@@ -172,7 +183,8 @@ async def forecast(
                 forecast_days=forecast_days,
                 generationtime_ms=elapsed_ms,
                 now=datetime.now(UTC),
-                history=recent[:-1],
+                history=recent[:-1] if recent else None,
+                weekly=weekly,
             )
             return JSONResponse(
                 content=payload,

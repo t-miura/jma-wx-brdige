@@ -142,7 +142,7 @@ def test_translate_forecast_hachijojima_hourly_daily_current() -> None:
     assert isinstance(daily, dict)
     assert daily["time"] == ["2026-11-17", "2026-11-18"]
     assert daily["weather_code"] == [61, 0]
-    assert daily["precipitation_probability_max"] == [30, None]
+    assert daily["precipitation_probability_max"] == [30, 0]
 
     current = result["current"]
     assert isinstance(current, dict)
@@ -268,3 +268,176 @@ def test_1700_issuance_preserves_today_minmax_from_earlier_report() -> None:
     assert daily["weather_code"] == [63, 61]
     assert daily["temperature_2m_max"] == [15.0, 21.0]
     assert daily["temperature_2m_min"] == [9.0, 9.0]
+
+
+def test_post_midnight_1700_report_merges_vpfw50_weekly_without_nulls() -> None:
+    """At 01:47 JST, yesterday's 17:00 VPFD51 lacks day-2 PoP/temps; VPFW50 fills them."""
+    from jma_wx_bridge.jma.models import (
+        AreaForecast,
+        PopSlot,
+        StationTemperature,
+        TempSlot,
+        WeatherSlot,
+        WeeklyAreaForecast,
+        WeeklyDay,
+    )
+
+    fc_1700 = AreaForecast(
+        office_code="130000",
+        class10_code="130010",
+        area_name="東京地方",
+        report_datetime="2026-12-05T17:00:00+09:00",
+        weather=[
+            WeatherSlot(
+                start_time="2026-12-05T17:00:00+09:00", duration="PT7H", weather_code="111"
+            ),
+            WeatherSlot(start_time="2026-12-06T00:00:00+09:00", duration="P1D", weather_code="202"),
+            WeatherSlot(start_time="2026-12-07T00:00:00+09:00", duration="P1D", weather_code="203"),
+        ],
+        pop=[
+            PopSlot(start_time="2026-12-05T18:00:00+09:00", duration="PT6H", pop_percent=10),
+            PopSlot(start_time="2026-12-06T00:00:00+09:00", duration="PT6H", pop_percent=50),
+            PopSlot(start_time="2026-12-06T06:00:00+09:00", duration="PT6H", pop_percent=50),
+            PopSlot(start_time="2026-12-06T12:00:00+09:00", duration="PT6H", pop_percent=30),
+            PopSlot(start_time="2026-12-06T18:00:00+09:00", duration="PT6H", pop_percent=30),
+        ],
+        stations=[
+            StationTemperature(
+                station_code="44132",
+                station_name="東京",
+                temperatures=[
+                    TempSlot(
+                        target_time="2026-12-06T00:00:00+09:00",
+                        temp_type="朝の最低気温",
+                        celsius=10.0,
+                    ),
+                    TempSlot(
+                        target_time="2026-12-06T09:00:00+09:00",
+                        temp_type="日中の最高気温",
+                        celsius=17.0,
+                    ),
+                ],
+            )
+        ],
+    )
+    weekly = WeeklyAreaForecast(
+        office_code="130000",
+        area_code="130010",
+        area_name="東京地方",
+        report_datetime="2026-12-05T17:00:00+09:00",
+        station_code="44132",
+        station_name="東京",
+        days=[
+            WeeklyDay(date="2026-12-06", weather_code="202", pop_percent=None),
+            WeeklyDay(
+                date="2026-12-07",
+                weather_code="203",
+                pop_percent=80,
+                temp_min_c=11.0,
+                temp_max_c=15.0,
+            ),
+            WeeklyDay(
+                date="2026-12-08",
+                weather_code="200",
+                pop_percent=40,
+                temp_min_c=9.0,
+                temp_max_c=16.0,
+            ),
+        ],
+    )
+
+    daily_vars = [
+        "weather_code",
+        "temperature_2m_max",
+        "temperature_2m_min",
+        "precipitation_hours",
+        "precipitation_probability_max",
+        "wind_speed_10m_max",
+        "wind_gusts_10m_max",
+        "wind_direction_10m_dominant",
+    ]
+
+    with_weekly = translate_forecast(
+        fc_1700,
+        latitude=35.7273671,
+        longitude=139.623591,
+        daily=daily_vars,
+        hourly=["temperature_2m", "weather_code", "precipitation_probability"],
+        current=["temperature_2m", "weather_code", "precipitation_probability"],
+        timezone="auto",
+        forecast_days=3,
+        now=datetime(2026, 12, 6, 1, 47, 44, tzinfo=JST),
+        weekly=weekly,
+    )
+    daily = with_weekly["daily"]
+    assert daily["time"] == ["2026-12-06", "2026-12-07", "2026-12-08"]
+    assert daily["weather_code"] == [61, 61, 3]
+    assert daily["temperature_2m_max"] == [17.0, 15.0, 16.0]
+    assert daily["temperature_2m_min"] == [10.0, 11.0, 9.0]
+    assert daily["precipitation_probability_max"] == [50, 80, 40]
+    assert daily["precipitation_hours"] == [12.0, 6.0, 0.0]
+
+    for key in daily_vars:
+        assert all(v is not None for v in daily[key])
+    for key in ("temperature_2m", "weather_code", "precipitation_probability"):
+        assert all(v is not None for v in with_weekly["hourly"][key])
+        assert with_weekly["current"][key] is not None
+
+    # Even without VPFW50 cached yet, day-2 PoP must fall back cleanly to a non-null int.
+    without_weekly = translate_forecast(
+        fc_1700,
+        latitude=35.7273671,
+        longitude=139.623591,
+        daily=daily_vars,
+        hourly=["temperature_2m", "weather_code", "precipitation_probability"],
+        current=["temperature_2m", "weather_code", "precipitation_probability"],
+        timezone="auto",
+        forecast_days=2,
+        now=datetime(2026, 12, 6, 1, 47, 44, tzinfo=JST),
+        weekly=None,
+    )
+    assert without_weekly["daily"]["precipitation_probability_max"] == [50, 50]
+    assert without_weekly["daily"]["precipitation_hours"] == [12.0, 6.0]
+    for key in daily_vars:
+        assert all(isinstance(v, (int, float)) for v in without_weekly["daily"][key])
+
+
+def test_history_backfills_dropped_pop_and_empty_forecast_has_no_nulls() -> None:
+    from jma_wx_bridge.jma.models import AreaForecast, PopSlot
+
+    fc_1100 = AreaForecast(
+        office_code="130000",
+        class10_code="130010",
+        area_name="東京地方",
+        report_datetime="2026-12-05T11:00:00+09:00",
+        pop=[PopSlot(start_time="2026-12-05T12:00:00+09:00", duration="PT6H", pop_percent=70)],
+    )
+    fc_1700 = AreaForecast(
+        office_code="130000",
+        class10_code="130010",
+        area_name="東京地方",
+        report_datetime="2026-12-05T17:00:00+09:00",
+        pop=[PopSlot(start_time="2026-12-05T18:00:00+09:00", duration="PT6H", pop_percent=10)],
+    )
+    res = translate_forecast(
+        fc_1700,
+        latitude=35.72,
+        longitude=139.62,
+        daily=[
+            "weather_code",
+            "temperature_2m_max",
+            "temperature_2m_min",
+            "precipitation_probability_max",
+            "precipitation_hours",
+        ],
+        current=["temperature_2m", "weather_code", "precipitation_probability"],
+        timezone="Asia/Tokyo",
+        forecast_days=2,
+        now=datetime(2026, 12, 5, 17, 30, tzinfo=JST),
+        history=[fc_1100],
+    )
+    assert res["current"]["precipitation_probability"] == 70
+    assert res["daily"]["precipitation_probability_max"] == [70, 0]
+    assert res["daily"]["temperature_2m_max"] == [0.0, 0.0]
+    assert res["daily"]["temperature_2m_min"] == [0.0, 0.0]
+    assert res["daily"]["weather_code"] == [0, 0]

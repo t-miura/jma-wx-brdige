@@ -1,4 +1,4 @@
-"""Translate JMA AreaForecast records into Open-Meteo /v1/forecast JSON responses."""
+"""Translate JMA AreaForecast and WeeklyAreaForecast records into Open-Meteo JSON."""
 
 from __future__ import annotations
 
@@ -8,7 +8,13 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from jma_wx_bridge.jma.models import AreaForecast, StationTemperature
+from jma_wx_bridge.jma.models import (
+    AreaForecast,
+    StationTemperature,
+    WeatherSlot,
+    WeeklyAreaForecast,
+    WeeklyDay,
+)
 from jma_wx_bridge.translator.wmo import telops_to_wmo
 
 JST = ZoneInfo("Asia/Tokyo")
@@ -43,9 +49,7 @@ def _resolve_timezone(tz_param: str) -> tuple[ZoneInfo | UTC.__class__, str, str
         return JST, "Asia/Tokyo", "JST"
 
 
-def _convert_temp(celsius: float | None, unit: str) -> float | None:
-    if celsius is None:
-        return None
+def _convert_temp(celsius: float, unit: str) -> float:
     if unit == "fahrenheit":
         return round(celsius * 9.0 / 5.0 + 32.0, 1)
     return round(celsius, 1)
@@ -109,16 +113,35 @@ def _parse_iso_dt(raw: str) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=JST)
 
 
-def _weather_slot_for_time(forecast: AreaForecast, target: datetime):
-    if not forecast.weather:
-        return None
-    for slot in forecast.weather:
+def _exact_weather_slot_for_time(
+    forecast: AreaForecast,
+    target: datetime,
+    *,
+    require_code: bool = False,
+) -> WeatherSlot | None:
+    slots = [s for s in forecast.weather if s.weather_code] if require_code else forecast.weather
+    for slot in slots:
         start = _parse_iso_dt(slot.start_time)
         end = start + _parse_iso_duration(slot.duration, default_hours=24)
         if start <= target < end:
             return slot
+    return None
+
+
+def _weather_slot_for_time(
+    forecast: AreaForecast,
+    target: datetime,
+    *,
+    require_code: bool = False,
+) -> WeatherSlot | None:
+    slots = [s for s in forecast.weather if s.weather_code] if require_code else forecast.weather
+    if not slots:
+        return None
+    exact = _exact_weather_slot_for_time(forecast, target, require_code=require_code)
+    if exact is not None:
+        return exact
     return min(
-        forecast.weather,
+        slots,
         key=lambda s: abs((_parse_iso_dt(s.start_time) - target).total_seconds()),
     )
 
@@ -148,10 +171,24 @@ def _diurnal_temp(hour_local: int, t_min: float, t_max: float) -> float:
     return round(t_min + (t_max - t_min) * weight, 1)
 
 
+def _build_weekly_day_map(weekly: WeeklyAreaForecast | None) -> dict[date, WeeklyDay]:
+    if weekly is None:
+        return {}
+    result: dict[date, WeeklyDay] = {}
+    for day in weekly.days:
+        try:
+            d = date.fromisoformat(day.date)
+        except ValueError:
+            continue
+        result[d] = day
+    return result
+
+
 def _build_daily_minmax(
     forecasts: list[AreaForecast],
+    weekly_by_date: dict[date, WeeklyDay] | None = None,
 ) -> dict[date, tuple[float | None, float | None]]:
-    """Merge (min_c, max_c) by JST date across chronological forecasts (oldest -> newest)."""
+    """Merge (min_c, max_c) by JST date across chronological VPFD51s, backfilled by VPFW50."""
     merged: dict[date, list[float | None]] = {}
 
     for fc in forecasts:
@@ -179,21 +216,97 @@ def _build_daily_minmax(
             elif untyped and entry[1] is None:
                 entry[1] = max(untyped)
 
+    # Backfill days missing from VPFD51 (e.g. 明後日..Day 7) using VPFW50 weekly forecasts.
+    if weekly_by_date:
+        for d, wday in weekly_by_date.items():
+            entry = merged.setdefault(d, [None, None])
+            if entry[0] is None and wday.temp_min_c is not None:
+                entry[0] = wday.temp_min_c
+            if entry[1] is None and wday.temp_max_c is not None:
+                entry[1] = wday.temp_max_c
+
     return {d: (vals[0], vals[1]) for d, vals in merged.items()}
 
 
-def _weather_for_time(forecast: AreaForecast, target: datetime) -> int | None:
-    slot = _weather_slot_for_time(forecast, target)
-    return telops_to_wmo(slot.weather_code) if slot is not None else None
+def _wmo_for_time(
+    forecast: AreaForecast,
+    target: datetime,
+    weekly_by_date: dict[date, WeeklyDay],
+) -> int:
+    """Resolve a non-null WMO weather code for target from VPFD51, then VPFW50, then 0."""
+    exact_slot = _exact_weather_slot_for_time(forecast, target, require_code=True)
+    if exact_slot is not None:
+        wmo = telops_to_wmo(exact_slot.weather_code)
+        if wmo is not None:
+            return wmo
+
+    jst_day = target.astimezone(JST).date()
+    wday = weekly_by_date.get(jst_day)
+    if wday is not None:
+        wmo = telops_to_wmo(wday.weather_code)
+        if wmo is not None:
+            return wmo
+
+    nearest_slot = _weather_slot_for_time(forecast, target, require_code=True)
+    if nearest_slot is not None:
+        wmo = telops_to_wmo(nearest_slot.weather_code)
+        if wmo is not None:
+            return wmo
+
+    coded_weekly = [
+        (d, wmo)
+        for d, day in weekly_by_date.items()
+        if (wmo := telops_to_wmo(day.weather_code)) is not None
+    ]
+    if coded_weekly:
+        return min(coded_weekly, key=lambda pair: abs((pair[0] - jst_day).days))[1]
+
+    return 0
 
 
-def _pop_for_time(forecast: AreaForecast, target: datetime) -> int | None:
-    for slot in forecast.pop:
-        start = _parse_iso_dt(slot.start_time)
-        end = start + _parse_iso_duration(slot.duration, default_hours=6)
-        if start <= target < end:
-            return slot.pop_percent
+def _fallback_pop_from_wmo(wmo: int | None) -> int:
+    """Infer a non-null probability of precipitation (%) from a WMO weather code."""
+    if wmo is None:
+        return 0
+    if wmo in {65, 75, 95}:
+        return 80
+    if wmo in {63, 73}:
+        return 70
+    if wmo >= 51:
+        return 50
+    return 0
+
+
+def _short_term_pop_for_time(
+    chronological: list[AreaForecast],
+    target: datetime,
+) -> int | None:
+    """Look up a 6-hour VPFD51 PoP slot covering target, preferring newer reports."""
+    for fc in reversed(chronological):
+        for slot in fc.pop:
+            if slot.pop_percent is None:
+                continue
+            start = _parse_iso_dt(slot.start_time)
+            end = start + _parse_iso_duration(slot.duration, default_hours=6)
+            if start <= target < end:
+                return slot.pop_percent
     return None
+
+
+def _resolved_pop_for_time(
+    chronological: list[AreaForecast],
+    forecast: AreaForecast,
+    weekly_by_date: dict[date, WeeklyDay],
+    target: datetime,
+) -> int:
+    """Resolve non-null PoP (%) for target: VPFD51 6h -> VPFW50 daily -> WMO fallback."""
+    short_pop = _short_term_pop_for_time(chronological, target)
+    if short_pop is not None:
+        return short_pop
+    wday = weekly_by_date.get(target.astimezone(JST).date())
+    if wday is not None and wday.pop_percent is not None:
+        return wday.pop_percent
+    return _fallback_pop_from_wmo(_wmo_for_time(forecast, target, weekly_by_date))
 
 
 def translate_forecast(
@@ -211,8 +324,9 @@ def translate_forecast(
     generationtime_ms: float = 0.5,
     now: datetime | None = None,
     history: list[AreaForecast] | None = None,
+    weekly: WeeklyAreaForecast | None = None,
 ) -> dict[str, object]:
-    """Translate an AreaForecast into an Open-Meteo /v1/forecast JSON-compatible dict."""
+    """Translate JMA VPFD51 (and optional VPFW50) records into Open-Meteo JSON."""
     tzinfo, tz_name, tz_abbr = _resolve_timezone(timezone)
     ref_now = (now or _parse_iso_dt(forecast.report_datetime)).astimezone(tzinfo)
     utc_offset = int((ref_now.utcoffset() or timedelta(0)).total_seconds())
@@ -224,24 +338,32 @@ def translate_forecast(
     hourly_times = [start_hour + timedelta(hours=i) for i in range(total_hours)]
 
     chronological = [*(history or []), forecast]
-    daily_minmax = _build_daily_minmax(chronological)
+    weekly_by_date = _build_weekly_day_map(weekly)
+    daily_minmax = _build_daily_minmax(chronological, weekly_by_date)
 
-    # Global fallback min/max if a specific day lacks station entries
+    # Global fallback min/max if a specific day lacks both VPFD51 and VPFW50 station entries.
     all_mins = [v[0] for v in daily_minmax.values() if v[0] is not None]
     all_maxs = [v[1] for v in daily_minmax.values() if v[1] is not None]
     fallback_min = sum(all_mins) / len(all_mins) if all_mins else None
     fallback_max = sum(all_maxs) / len(all_maxs) if all_maxs else None
 
-    def _temp_at(dt: datetime) -> float | None:
-        d = dt.astimezone(JST).date()
-        t_min, t_max = daily_minmax.get(d, (fallback_min, fallback_max))
-        if t_min is None and t_max is None:
-            return None
-        lo = t_min if t_min is not None else t_max
-        hi = t_max if t_max is not None else t_min
-        assert lo is not None and hi is not None
+    def _day_minmax_c(d: date) -> tuple[float, float]:
+        raw_min, raw_max = daily_minmax.get(d, (None, None))
+        lo = raw_min if raw_min is not None else fallback_min
+        hi = raw_max if raw_max is not None else fallback_max
+        if lo is None and hi is None:
+            return (0.0, 0.0)
+        if lo is None:
+            assert hi is not None
+            lo = hi
+        if hi is None:
+            hi = lo
         if lo > hi:
             lo, hi = hi, lo
+        return (lo, hi)
+
+    def _temp_at(dt: datetime) -> float:
+        lo, hi = _day_minmax_c(dt.astimezone(JST).date())
         c_val = _diurnal_temp(dt.astimezone(JST).hour, lo, hi)
         return _convert_temp(c_val, temperature_unit)
 
@@ -270,10 +392,12 @@ def translate_forecast(
                 curr_data[var] = _temp_at(curr_dt)
             elif var == "weather_code":
                 curr_units[var] = "wmo code"
-                curr_data[var] = _weather_for_time(forecast, curr_dt)
+                curr_data[var] = _wmo_for_time(forecast, curr_dt, weekly_by_date)
             elif var == "precipitation_probability":
                 curr_units[var] = "%"
-                curr_data[var] = _pop_for_time(forecast, curr_dt)
+                curr_data[var] = _resolved_pop_for_time(
+                    chronological, forecast, weekly_by_date, curr_dt
+                )
         payload["current_units"] = curr_units
         payload["current"] = curr_data
 
@@ -286,10 +410,13 @@ def translate_forecast(
                 h_data[var] = [_temp_at(dt) for dt in hourly_times]
             elif var == "weather_code":
                 h_units[var] = "wmo code"
-                h_data[var] = [_weather_for_time(forecast, dt) for dt in hourly_times]
+                h_data[var] = [_wmo_for_time(forecast, dt, weekly_by_date) for dt in hourly_times]
             elif var == "precipitation_probability":
                 h_units[var] = "%"
-                h_data[var] = [_pop_for_time(forecast, dt) for dt in hourly_times]
+                h_data[var] = [
+                    _resolved_pop_for_time(chronological, forecast, weekly_by_date, dt)
+                    for dt in hourly_times
+                ]
         payload["hourly_units"] = h_units
         payload["hourly"] = h_data
 
@@ -300,76 +427,82 @@ def translate_forecast(
         d_data: dict[str, object] = {"time": [d.isoformat() for d in dates]}
         wind_unit_lbl = _wind_unit_label(wind_speed_unit)
 
-        def _day_slot(d: date):
-            return _weather_slot_for_time(
-                forecast, datetime(d.year, d.month, d.day, 12, 0, tzinfo=tzinfo)
-            )
+        def _day_noon(d: date) -> datetime:
+            return datetime(d.year, d.month, d.day, 12, 0, tzinfo=tzinfo)
+
+        def _day_slot(d: date) -> WeatherSlot | None:
+            return _weather_slot_for_time(forecast, _day_noon(d))
 
         for var in daily:
             if var == "weather_code":
                 d_units[var] = "wmo code"
-                d_data[var] = [
-                    telops_to_wmo(slot.weather_code) if (slot := _day_slot(d)) else 0 for d in dates
-                ]
+                d_data[var] = [_wmo_for_time(forecast, _day_noon(d), weekly_by_date) for d in dates]
             elif var == "temperature_2m_max":
                 d_units[var] = temp_unit_label
-                vals = []
-                for d in dates:
-                    raw_max = daily_minmax.get(d, (None, None))[1]
-                    vals.append(
-                        _convert_temp(
-                            raw_max if raw_max is not None else fallback_max,
-                            temperature_unit,
-                        )
+                d_data[var] = [
+                    _convert_temp(
+                        _day_minmax_c(_day_noon(d).astimezone(JST).date())[1],
+                        temperature_unit,
                     )
-                d_data[var] = vals
+                    for d in dates
+                ]
             elif var == "temperature_2m_min":
                 d_units[var] = temp_unit_label
-                vals = []
-                for d in dates:
-                    raw_min = daily_minmax.get(d, (None, None))[0]
-                    vals.append(
-                        _convert_temp(
-                            raw_min if raw_min is not None else fallback_min,
-                            temperature_unit,
-                        )
+                d_data[var] = [
+                    _convert_temp(
+                        _day_minmax_c(_day_noon(d).astimezone(JST).date())[0],
+                        temperature_unit,
                     )
-                d_data[var] = vals
+                    for d in dates
+                ]
             elif var == "precipitation_probability_max":
                 d_units[var] = "%"
-                max_pops: list[int | None] = []
+                max_pops: list[int] = []
                 for d in dates:
                     day_vals = [
                         p
                         for h in range(24)
                         if (
-                            p := _pop_for_time(
-                                forecast, datetime(d.year, d.month, d.day, h, 0, tzinfo=tzinfo)
+                            p := _short_term_pop_for_time(
+                                chronological, datetime(d.year, d.month, d.day, h, 0, tzinfo=tzinfo)
                             )
                         )
                         is not None
                     ]
-                    max_pops.append(max(day_vals) if day_vals else None)
+                    if day_vals:
+                        max_pops.append(max(day_vals))
+                    else:
+                        jst_d = _day_noon(d).astimezone(JST).date()
+                        wday = weekly_by_date.get(jst_d)
+                        if wday is not None and wday.pop_percent is not None:
+                            max_pops.append(wday.pop_percent)
+                        else:
+                            wmo = _wmo_for_time(forecast, _day_noon(d), weekly_by_date)
+                            max_pops.append(_fallback_pop_from_wmo(wmo))
                 d_data[var] = max_pops
             elif var == "precipitation_hours":
                 d_units[var] = "h"
                 precip_hours: list[float] = []
                 for d in dates:
-                    wet_hours = sum(
-                        1.0
+                    short_vals = [
+                        p
                         for h in range(24)
                         if (
-                            p := _pop_for_time(
-                                forecast, datetime(d.year, d.month, d.day, h, 0, tzinfo=tzinfo)
+                            p := _short_term_pop_for_time(
+                                chronological, datetime(d.year, d.month, d.day, h, 0, tzinfo=tzinfo)
                             )
                         )
                         is not None
-                        and p >= 50
-                    )
+                    ]
+                    wet_hours = sum((1.0 for p in short_vals if p >= 50), 0.0)
                     if wet_hours == 0.0:
-                        slot = _day_slot(d)
-                        wmo = telops_to_wmo(slot.weather_code) if slot else None
-                        if wmo is not None and wmo >= 51:
+                        wmo = _wmo_for_time(forecast, _day_noon(d), weekly_by_date)
+                        jst_d = _day_noon(d).astimezone(JST).date()
+                        wday = weekly_by_date.get(jst_d)
+                        weekly_pop = wday.pop_percent if wday is not None else None
+                        if wmo >= 51 or (
+                            not short_vals and weekly_pop is not None and weekly_pop >= 50
+                        ):
                             wet_hours = 6.0
                     precip_hours.append(wet_hours)
                 d_data[var] = precip_hours

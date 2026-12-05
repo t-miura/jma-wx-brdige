@@ -10,7 +10,7 @@ Local proxy server acting as a drop-in replacement for the Open-Meteo `/v1/forec
 - **Database:** SQLite 3 (included in Python's standard library; no external DB server needed)
 - **Network:** Outbound HTTPS access to:
   - `www.jma.go.jp` (one-time setup to fetch JMA Class10s boundary GeoJSON)
-  - `www.data.jma.go.jp` (periodic `regular.xml` & `VPFD51` XML polling)
+  - `www.data.jma.go.jp` (periodic `regular.xml`, `VPFD51` short-term, and `VPFW50` weekly XML polling)
   - `api.open-meteo.com` (optional, only for non-Japan passthrough requests)
 
 ## Setup
@@ -55,7 +55,7 @@ Sanity check:
 
 ```bash
 curl -s http://127.0.0.1:8000/healthz
-# {"status":"ok","areas_loaded":153,"cached_forecasts":...}
+# {"status":"ok","areas_loaded":153,"cached_forecasts":...,"cached_weekly_forecasts":...}
 ```
 
 Then point your client (e.g., `meshing-around`) to `http://127.0.0.1:8000/v1/forecast`.
@@ -152,6 +152,14 @@ nohup uv run uvicorn jma_wx_bridge.main:app --host 127.0.0.1 --port 8000 > jma-w
 | `JMA_WX_CACHE_RETENTION_DAYS` | `3` | Days before cached rows are pruned |
 | `JMA_WX_ENABLE_BACKGROUND_POLL` | `true` | Toggle background JMA poller |
 | `JMA_WX_OPEN_METEO_BASE_URL` | `https://api.open-meteo.com/v1/forecast` | Upstream Open-Meteo endpoint |
+
+## Forecast Data & Compatibility
+
+For coordinates inside Japan, JMA-WX-Bridge combines two JMA forecast feeds from `regular.xml` in SQLite (WAL mode):
+
+- **Short-term (`VPFD51` / 府県天気予報, issued at 05:00, 11:00, 17:00 JST):** Provides 6-hour precipitation probability (`PoP`), weather codes, and station min/max temperatures for days 1–2. Recent historical reports are retained so earlier same-day values are preserved after the 17:00 issuance.
+- **Weekly (`VPFW50` / 府県週間天気予報, issued at 11:00, 17:00 JST):** Backfills official daily weather codes, daily `PoP`, and station min/max temperatures for days 2–7 — including the 00:00–05:00 JST window when yesterday's 17:00 `VPFD51` no longer covers tomorrow's `PoP`.
+- **Non-null numeric guarantees:** If weekly data is not yet cached (cold start or extended WAN outage), numeric `daily`, `hourly`, and `current` fields fall back cleanly (e.g., WMO-derived `PoP` and temperature fallbacks) so strict Open-Meteo clients such as `meshing-around` never encounter `null` values.
 
 ## Test & Lint
 

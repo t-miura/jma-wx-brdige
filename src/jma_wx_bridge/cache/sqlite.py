@@ -7,7 +7,48 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from jma_wx_bridge.jma.models import AreaForecast
+from jma_wx_bridge.jma.models import AreaForecast, WeeklyAreaForecast
+
+# Class10s -> JMA VPFW50 composite weekly forecast area codes where VPFW50 groups
+# multiple Class10s regions under a single non-office weekly code (verified against all
+# 56 JMA VPFW50 offices).
+_WEEKLY_AREA_OVERRIDES: dict[str, str] = {
+    "014010": "014000",  # 根室地方 -> 釧路・根室・十勝地方
+    "014020": "014000",  # 釧路地方 -> 釧路・根室・十勝地方
+    "014030": "014000",  # 十勝地方 -> 釧路・根室・十勝地方
+    "020010": "020100",  # 青森 津軽 -> 津軽・下北
+    "020020": "020100",  # 青森 下北 -> 津軽・下北
+    "030020": "030100",  # 岩手 沿岸北部 -> 沿岸
+    "030030": "030100",  # 岩手 沿岸南部 -> 沿岸
+    "070010": "070100",  # 福島 中通り -> 中通り・浜通り
+    "070020": "070100",  # 福島 浜通り -> 中通り・浜通り
+    "200020": "200100",  # 長野 中部 -> 中部・南部
+    "200030": "200100",  # 長野 南部 -> 中部・南部
+    "420010": "420100",  # 長崎 南部 -> 南部・北部・五島
+    "420020": "420100",  # 長崎 北部 -> 南部・北部・五島
+    "420040": "420100",  # 長崎 五島 -> 南部・北部・五島
+}
+
+
+def candidate_weekly_area_codes(
+    class10_code: str,
+    office_code: str | None = None,
+) -> list[str]:
+    """Return ordered candidate VPFW50 area codes for a JMA Class10s/Office pair."""
+    candidates: list[str] = []
+
+    def _add(code: str | None) -> None:
+        if code and code not in candidates:
+            candidates.append(code)
+
+    _add(class10_code)
+    _add(_WEEKLY_AREA_OVERRIDES.get(class10_code))
+    _add(office_code)
+    if len(class10_code) == 6 and class10_code.isdigit():
+        _add(f"{class10_code[:4]}00")
+        _add(f"{class10_code[:2]}0100")
+        _add(f"{class10_code[:3]}000")
+    return candidates
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +115,23 @@ class SQLiteCache:
                     ON forecasts (class10_code, report_datetime DESC);
                 CREATE INDEX IF NOT EXISTS idx_forecasts_fetched_at
                     ON forecasts (fetched_at);
+
+                CREATE TABLE IF NOT EXISTS weekly_forecasts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    office_code TEXT NOT NULL,
+                    area_code TEXT NOT NULL,
+                    report_datetime TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    fetched_at TEXT NOT NULL,
+                    UNIQUE (area_code, report_datetime)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_weekly_forecasts_lookup
+                    ON weekly_forecasts (area_code, report_datetime DESC);
+                CREATE INDEX IF NOT EXISTS idx_weekly_forecasts_office
+                    ON weekly_forecasts (office_code, report_datetime DESC);
+                CREATE INDEX IF NOT EXISTS idx_weekly_forecasts_fetched_at
+                    ON weekly_forecasts (fetched_at);
 
                 CREATE TABLE IF NOT EXISTS passthrough_cache (
                     cache_key TEXT PRIMARY KEY,
@@ -190,6 +248,7 @@ class SQLiteCache:
         office_code: str | None = None,
     ) -> AreaForecast | None:
         """Return the most recent cached AreaForecast for a Class10s (or Office) code."""
+        row = None
         if office_code is not None:
             row = self._conn.execute(
                 """
@@ -200,7 +259,7 @@ class SQLiteCache:
                 """,
                 (class10_code, office_code),
             ).fetchone()
-        else:
+        if row is None:
             row = self._conn.execute(
                 """
                 SELECT payload_json FROM forecasts
@@ -223,6 +282,7 @@ class SQLiteCache:
         limit: int = 8,
     ) -> list[AreaForecast]:
         """Return up to ``limit`` recent forecasts ordered oldest-to-newest."""
+        rows: list[sqlite3.Row] = []
         if office_code is not None:
             rows = self._conn.execute(
                 """
@@ -233,7 +293,7 @@ class SQLiteCache:
                 """,
                 (class10_code, office_code, limit),
             ).fetchall()
-        else:
+        if not rows:
             rows = self._conn.execute(
                 """
                 SELECT payload_json FROM forecasts
@@ -249,6 +309,74 @@ class SQLiteCache:
     def count_forecasts(self) -> int:
         """Return total number of stored forecast rows."""
         row = self._conn.execute("SELECT COUNT(*) AS cnt FROM forecasts").fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def upsert_weekly_forecast(
+        self,
+        forecast: WeeklyAreaForecast,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        """Insert or update a parsed VPFW50 WeeklyAreaForecast."""
+        ts = (now or datetime.now(UTC)).isoformat()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO weekly_forecasts (
+                    office_code, area_code, report_datetime, payload_json, fetched_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(area_code, report_datetime) DO UPDATE SET
+                    office_code = excluded.office_code,
+                    payload_json = excluded.payload_json,
+                    fetched_at = excluded.fetched_at
+                """,
+                (
+                    forecast.office_code,
+                    forecast.area_code,
+                    forecast.report_datetime,
+                    forecast.model_dump_json(),
+                    ts,
+                ),
+            )
+
+    def get_latest_weekly_forecast(
+        self,
+        class10_code: str,
+        *,
+        office_code: str | None = None,
+    ) -> WeeklyAreaForecast | None:
+        """Return the most recent cached VPFW50 forecast matching a Class10s/Office pair."""
+        for code in candidate_weekly_area_codes(class10_code, office_code):
+            row = self._conn.execute(
+                """
+                SELECT payload_json FROM weekly_forecasts
+                WHERE area_code = ?
+                ORDER BY report_datetime DESC, id DESC
+                LIMIT 1
+                """,
+                (code,),
+            ).fetchone()
+            if row is not None:
+                return WeeklyAreaForecast.model_validate_json(row["payload_json"])
+
+        if office_code is not None:
+            row = self._conn.execute(
+                """
+                SELECT payload_json FROM weekly_forecasts
+                WHERE office_code = ?
+                ORDER BY report_datetime DESC, id DESC
+                LIMIT 1
+                """,
+                (office_code,),
+            ).fetchone()
+            if row is not None:
+                return WeeklyAreaForecast.model_validate_json(row["payload_json"])
+        return None
+
+    def count_weekly_forecasts(self) -> int:
+        """Return total number of stored VPFW50 weekly forecast rows."""
+        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM weekly_forecasts").fetchone()
         return int(row["cnt"]) if row is not None else 0
 
     def get_passthrough_cache(self, cache_key: str) -> PassthroughCacheEntry | None:
@@ -311,6 +439,10 @@ class SQLiteCache:
         with self._conn:
             cur = self._conn.execute(
                 "DELETE FROM forecasts WHERE fetched_at < ?",
+                (cutoff,),
+            )
+            self._conn.execute(
+                "DELETE FROM weekly_forecasts WHERE fetched_at < ?",
                 (cutoff,),
             )
             self._conn.execute(
