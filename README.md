@@ -1,6 +1,12 @@
 # JMA-WX-Bridge
 
-Local proxy server acting as a drop-in replacement for the Open-Meteo `/v1/forecast` API, backed by Japan Meteorological Agency (JMA) XML feeds for locations in Japan and transparent passthrough (with stale-if-error caching) to Open-Meteo for the rest of the world.
+Local proxy server acting as a drop-in replacement for:
+- **Open-Meteo `/v1/forecast`** (weather forecasts)
+- **NOAA NWS `/alerts/active.atom`** (weather warnings/advisories, tornado warning info, designated river flood forecasts, and tsunami warnings/advisories)
+- **USGS FDSN `/fdsnws/event/1/query`** (earthquakes in QuakeML 1.2)
+- **USGS HANS `/hans-public/api/volcano/getCapElevated`** (elevated volcano alerts, merged with USGS)
+
+All Japan requests are served from locally cached Japan Meteorological Agency (JMA) feeds in SQLite (WAL mode) so data remains available even during WAN outages, while non-Japan coordinates fall through transparently to Open-Meteo / NOAA / USGS with stale-if-error caching.
 
 ## Requirements
 
@@ -9,9 +15,9 @@ Local proxy server acting as a drop-in replacement for the Open-Meteo `/v1/forec
 - **Package Manager:** [`uv`](https://docs.astral.sh/uv/) (recommended), or any PEP 621-compatible tool (`pip install -e .`)
 - **Database:** SQLite 3 (included in Python's standard library; no external DB server needed)
 - **Network:** Outbound HTTPS access to:
-  - `www.jma.go.jp` (one-time setup to fetch JMA Class10s boundary GeoJSON)
-  - `www.data.jma.go.jp` (periodic `regular.xml`, `VPFD51` short-term, and `VPFW50` weekly XML polling)
-  - `api.open-meteo.com` (optional, only for non-Japan passthrough requests)
+  - `www.jma.go.jp` (one-time setup for Class10s/Tsunami GeoJSON + Volcano catalog, periodic standing volcano alert snapshots, and optional R8 warning reconciliation)
+  - `www.data.jma.go.jp` (official JMA Public XML feeds: `regular.xml`, `extra.xml`/`extra_l.xml`, `eqvol.xml`/`eqvol_l.xml`, and one-time `jma_multilingual.xlsx` download)
+  - `api.open-meteo.com`, `api.weather.gov`, `earthquake.usgs.gov`, `volcanoes.usgs.gov` (optional, for non-Japan passthrough / volcano merge)
 
 ## Setup
 
@@ -33,7 +39,7 @@ Local proxy server acting as a drop-in replacement for the Open-Meteo `/v1/forec
    uv sync
    ```
 
-3. **Fetch JMA boundary data** (downloads JMA's official `area.json` and `geojson/class10s.json` into `src/jma_wx_bridge/geo/data/jma_areas.geojson`, which is gitignored so JMA data is not redistributed in the repository):
+3. **Fetch official JMA static datasets** (downloads Class10s polygons, Tsunami forecast region coastlines, Volcano coordinates, and JMA's official multilingual JA→EN dictionary into `src/jma_wx_bridge/geo/data/`, all gitignored so JMA data is not redistributed in the repository):
 
    ```bash
    uv run python scripts/fetch_jma_geojson.py
@@ -51,14 +57,27 @@ Local proxy server acting as a drop-in replacement for the Open-Meteo `/v1/forec
 uv run uvicorn jma_wx_bridge.main:app --host 0.0.0.0 --port 8000
 ```
 
-Sanity check:
+Sanity checks:
 
 ```bash
 curl -s http://127.0.0.1:8000/healthz
-# {"status":"ok","areas_loaded":153,"cached_forecasts":...,"cached_weekly_forecasts":...}
+curl -s "http://127.0.0.1:8000/alerts/active.atom?point=35.70,139.63"
+curl -s "http://127.0.0.1:8000/fdsnws/event/1/query?format=xml&latitude=35.70&longitude=139.63&maxradiuskm=100&minmagnitude=1.5&starttime=2026-11-30"
+curl -s "http://127.0.0.1:8000/hans-public/api/volcano/getCapElevated"
 ```
 
-Then point your client (e.g., `meshing-around`) to `http://127.0.0.1:8000/v1/forecast`.
+## Connecting `meshing-around`
+
+Point `meshing-around`'s upstream URLs to your local `JMA-WX-Bridge` instance (e.g., `http://127.0.0.1:8000`):
+
+| Feature | `meshing-around` File | Bridge Endpoint |
+| --- | --- | --- |
+| Weather Forecast | `modules/wx_meteo.py` (`url = ...`) | `http://127.0.0.1:8000/v1/forecast` |
+| Weather / River / Tornado / Tsunami Alerts | `modules/locationdata.py` (`getWeatherAlertsNOAA` & `getActiveWeatherAlertsDetailNOAA`) | `http://127.0.0.1:8000/alerts/active.atom?point=` |
+| Earthquakes | `modules/locationdata.py` (`checkUSGSEarthQuake`) | `http://127.0.0.1:8000/fdsnws/event/1/query?...` |
+| Volcanoes | `modules/locationdata.py` (`get_volcano_usgs`) | `http://127.0.0.1:8000/hans-public/api/volcano/getCapElevated` |
+
+> **Note for `meshing-around` users:** When `UseMeteoWxAPI = True` is set in `config.ini`, `mesh_bot.py` (`handle_wxalert`) contains an early guard `if my_settings.use_meteo_wxApi: return "wxalert is not supported"` that disables interactive `alert`/`wxalert` commands (even though scheduled `wxAlertBroadcastEnabled = True` broadcasts still work). Remove that guard in `mesh_bot.py` to enable interactive `alert` / `wxalert` commands alongside Open-Meteo forecasts.
 
 ### Running as a Background Service
 
@@ -68,7 +87,7 @@ Create `~/.config/systemd/user/jma-wx-bridge.service`:
 
 ```ini
 [Unit]
-Description=JMA-WX-Bridge (JMA-to-OpenMeteo Proxy)
+Description=JMA-WX-Bridge (JMA Weather & Disaster Alert Proxy)
 After=network-online.target
 Wants=network-online.target
 
@@ -147,19 +166,46 @@ nohup uv run uvicorn jma_wx_bridge.main:app --host 127.0.0.1 --port 8000 > jma-w
 | Variable | Default | Description |
 | --- | --- | --- |
 | `JMA_WX_DB_PATH` | `jma_wx_bridge.db` | SQLite WAL cache file path |
-| `JMA_WX_GEOJSON_PATH` | *(bundled)* | Optional custom GeoJSON override |
-| `JMA_WX_POLL_INTERVAL_MINUTES` | `20` | JMA `regular.xml` poll interval |
-| `JMA_WX_CACHE_RETENTION_DAYS` | `3` | Days before cached rows are pruned |
-| `JMA_WX_ENABLE_BACKGROUND_POLL` | `true` | Toggle background JMA poller |
+| `JMA_WX_GEOJSON_PATH` | *(bundled)* | Optional custom Class10s GeoJSON override |
+| `JMA_WX_TSUNAMI_GEOJSON_PATH` | *(bundled)* | Optional custom Tsunami coastline GeoJSON override |
+| `JMA_WX_VOLCANO_CATALOG_PATH` | *(bundled)* | Optional custom Volcano catalog JSON override |
+| `JMA_WX_DICTIONARY_PATH` | *(bundled)* | Optional custom JA→EN dictionary JSON override |
+| `JMA_WX_POLL_INTERVAL_MINUTES` | `20` | JMA `regular.xml` forecast poll interval |
+| `JMA_WX_ALERT_POLL_INTERVAL_SECONDS` | `60` | JMA `extra.xml` / `eqvol.xml` disaster poll interval |
+| `JMA_WX_VOLCANO_POLL_INTERVAL_MINUTES` | `10` | Standing volcano alert snapshot poll interval |
+| `JMA_WX_CACHE_RETENTION_DAYS` | `3` | Days before cached weather forecasts are pruned |
+| `JMA_WX_EARTHQUAKE_RETENTION_DAYS` | `14` | Days before cached earthquakes are pruned (must be ≥ 7 for USGS 7-day queries) |
+| `JMA_WX_ALERT_MIN_LEVEL` | `2` | Minimum alert level in `/alerts/active.atom` (`2`=Advisories+, `3`=Warnings+, `4`=Urgent+, `5`=Emergency+). Also overridable per request via `?min_level=` |
+| `JMA_WX_ALERT_LANGUAGE` | `en` | Alert/earthquake/volcano output language (`en` or `ja`). Also overridable per request via `?lang=` |
+| `JMA_WX_TSUNAMI_COASTAL_RADIUS_KM` | `30.0` | Distance (km) from JMA tsunami forecast coastlines within which tsunami alerts surface |
+| `JMA_WX_ENABLE_BACKGROUND_POLL` | `true` | Toggle all background JMA pollers |
+| `JMA_WX_ENABLE_DISASTER_POLL` | `true` | Toggle background disaster poller (`extra.xml` / `eqvol.xml`) |
+| `JMA_WX_ENABLE_R8_JSON_RECONCILE` | `false` | Optional reconciliation against JMA `bosai/warning/data/r8/{office}.json` snapshots |
+| `JMA_WX_ENABLE_VOLCANO_JSON_POLL` | `true` | Poll JMA `bosai/volcano/data/warning.json` for standing multi-year volcano warnings |
 | `JMA_WX_OPEN_METEO_BASE_URL` | `https://api.open-meteo.com/v1/forecast` | Upstream Open-Meteo endpoint |
+| `JMA_WX_NOAA_ALERTS_BASE_URL` | `https://api.weather.gov/alerts/active.atom` | Upstream NOAA Active Alerts endpoint |
+| `JMA_WX_USGS_QUAKE_BASE_URL` | `https://earthquake.usgs.gov/fdsnws/event/1/query` | Upstream USGS FDSN Earthquake endpoint |
+| `JMA_WX_USGS_VOLCANO_BASE_URL` | `https://volcanoes.usgs.gov/hans-public/api/volcano/getCapElevated` | Upstream USGS HANS Volcano endpoint |
 
-## Forecast Data & Compatibility
+## Data Sources & Compatibility
+
+### Weather Forecasts (`/v1/forecast`)
 
 For coordinates inside Japan, JMA-WX-Bridge combines two JMA forecast feeds from `regular.xml` in SQLite (WAL mode):
 
 - **Short-term (`VPFD51` / 府県天気予報, issued at 05:00, 11:00, 17:00 JST):** Provides 6-hour precipitation probability (`PoP`), weather codes, and station min/max temperatures for days 1–2. Recent historical reports are retained so earlier same-day values are preserved after the 17:00 issuance.
-- **Weekly (`VPFW50` / 府県週間天気予報, issued at 11:00, 17:00 JST):** Backfills official daily weather codes, daily `PoP`, and station min/max temperatures for days 2–7 — including the 00:00–05:00 JST window when yesterday's 17:00 `VPFD51` no longer covers tomorrow's `PoP`.
-- **Non-null numeric guarantees:** If weekly data is not yet cached (cold start or extended WAN outage), numeric `daily`, `hourly`, and `current` fields fall back cleanly (e.g., WMO-derived `PoP` and temperature fallbacks) so strict Open-Meteo clients such as `meshing-around` never encounter `null` values.
+- **Weekly (`VPFW50` / 府県週間天気予報, issued at 11:00, 17:00 JST):** Backfills official daily weather codes, daily `PoP`, and station min/max temperatures for days 2–7.
+- **Non-null numeric guarantees:** Numeric `daily`, `hourly`, and `current` fields always resolve cleanly so strict Open-Meteo clients such as `meshing-around` never encounter `null` values.
+
+### Natural Disaster Alerts (`/alerts/active.atom`, `/fdsnws/event/1/query`, `/hans-public/api/volcano/getCapElevated`)
+
+- **Weather Warnings (`VPWW55`–`VPWW61` R8 + `VPWW53` fallback):** Supports JMA's May 2026 (Reiwa 8) 5-level phenomenon-split warnings (including Level 4 Urgent Warnings `危険警報` and separate Landslide codes) while falling back to `VPWW53` if needed.
+- **Tornado Warning Information (`VPHW50`/`VPHW51`):** Mapped by Class10s area with automatic `ValidDateTime` expiry.
+- **Designated River Flood Forecasts (`VXKO*`):** Mapped to affected prefectural offices (Levels 2–5), cleared automatically on code `10` or cancellation.
+- **Tsunami Warnings & Advisories (`VTSE41`):** Matched against JMA's 66 official Tsunami Forecast Region coastlines (`tsunami.json`) within `JMA_WX_TSUNAMI_COASTAL_RADIUS_KM` and sorted at the very top of `/alerts/active.atom`.
+- **Earthquakes (`VXSE53` + `VXSE52`):** Deduplicated by `Head/EventID` (`VXSE53` supersedes `VXSE52`), retained for 14 days, Haversine-filtered by `maxradiuskm`, and formatted in QuakeML 1.2 with official JMA English epicenter names, Max Shindo, depth, and tsunami status.
+- **Volcanoes (`VFVO50` + `bosai/volcano/data/warning.json`):** Standing elevated Japanese volcanoes (Alert Level 2–5) translated into USGS HANS JSON and merged with upstream USGS US volcanoes.
+- **Drill & Test Rejection:** Every JMA XML parser enforces `<Control><Status> == "通常"`, discarding `"訓練"` (drill) and `"試験"` (test) telegrams.
 
 ## Test & Lint
 
@@ -172,24 +218,23 @@ uv run ruff check .
 
 ### Data Source's Terms and Conditions
 
-This script uses [Public XML Feed from JMA](https://xml.kishou.go.jp/xmlpull.html).
+This script uses [Public XML Feed from JMA](https://xml.kishou.go.jp/xmlpull.html) and [JMA Multilingual Dictionary](https://www.data.jma.go.jp/developer/multilingual.html).
 
 Terms and Conditions for all informations are applied correspondingly to theirs.
 
 ### Always refer reliable, primary source for critical applications/situations
 
-Although this script uses data from JMA(Japan Meteorological Agency)'s Public service,
+Although this script uses data from JMA (Japan Meteorological Agency)'s Public service,
 no certainty nor reliability is guaranteed by any means.
 
 Use reliable source directly for any critical applications and/or situations:
   - [JMA Official Website](https://www.jma.go.jp/bosai/#lang=en)
   - [NHK World Japan: National Weather Forecast](https://www3.nhk.or.jp/nhkworld/news/weather/)
-  - [NHK AM/FM Broadcast Frequency Llist](https://www.nhk.or.jp/radio/info/frequency.html)
-
+  - [NHK AM/FM Broadcast Frequency List](https://www.nhk.or.jp/radio/info/frequency.html)
 
 ### License
 
-This script is licensed under GNU GENERAL PUBLIC LICENSE Version 3(GPLv3).
+This script is licensed under GNU GENERAL PUBLIC LICENSE Version 3 (GPLv3).
 Refer LICENSE for full text.
 
 ### General Terms

@@ -9,3 +9,6 @@ __pycache__/
 *.db-shm
 *.db-wal
 src/jma_wx_bridge/geo/data/jma_areas.geojson
+src/jma_wx_bridge/geo/data/jma_tsunami_areas.geojson
+src/jma_wx_bridge/geo/data/jma_volcanoes.json
+src/jma_wx_bridge/geo/data/jma_dictionary_en.json

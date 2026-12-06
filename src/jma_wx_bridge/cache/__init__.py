@@ -1,5 +1,10 @@
-"""Local SQLite persistence for JMA forecasts and feed state."""
+"""SQLite WAL-mode cache package."""
 
-from jma_wx_bridge.cache.sqlite import FeedState, SQLiteCache
+from jma_wx_bridge.cache.sqlite import (
+    FeedState,
+    PassthroughCacheEntry,
+    ResolvedAreaWarning,
+    SQLiteCache,
+)
 
-__all__ = ["FeedState", "SQLiteCache"]
+__all__ = ["FeedState", "PassthroughCacheEntry", "ResolvedAreaWarning", "SQLiteCache"]
